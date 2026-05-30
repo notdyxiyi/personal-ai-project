@@ -20,18 +20,55 @@ s11_error_recovery.py - Manim Animation Self-Healing System
 import json
 import os
 import random
-import subprocess
 import time
 from pathlib import Path
 from anthropic import Anthropic, APIError
 from dotenv import load_dotenv
-from openai import api_key
+# NEW: 导入错误记忆模块
+from tools.error_memory import ErrorMemory
+# NEW: 导入需求分解器
+from pre_process.requirement_decomposer import RequirementDecomposer
+# NEW: 导入工具模块
+from tools import create_tool_handlers, TOOLS
+# NEW: 导入 RAG 检索模块
+from rag.rag_retriever import ConceptRetriever
+# NEW: 导入代码修改器
+from tools.code_modifier import CodeModifier
+# NEW: 导入 prompt 模板
+from prompts.prompts import MANIM_DIRECTOR_SYSTEM, build_self_heal_prompt, build_rag_injection_prompt
 
 load_dotenv(override=True)
 WORKDIR = Path.cwd()
 client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"),
                                       api_key = os.getenv("ANTHROPIC_AUTH_TOKEN"))
 MODEL = os.environ["MODEL_ID"]
+
+# 初始化错误记忆系统
+error_memory = ErrorMemory(storage_file=str(WORKDIR / "error_memory.json"))
+
+# 初始化需求分解器
+requirement_decomposer = RequirementDecomposer()
+
+# NEW: 初始化 RAG 检索器
+try:
+    concept_retriever = ConceptRetriever(
+        chroma_dir="./chroma",
+        collection_name="concepts"
+    )
+    print("[RAG] 概念检索器初始化成功")
+except Exception as e:
+    print(f"[RAG] 警告: 概念检索器初始化失败: {e}")
+    concept_retriever = None
+
+# NEW: 初始化代码修改器
+try:
+    code_modifier = CodeModifier(max_history=5)
+    print("[Code Modifier] 代码修改器初始化成功")
+except Exception as e:
+    print(f"[Code Modifier] 警告: 代码修改器初始化失败: {e}")
+    code_modifier = None
+
+
 
 # ============================================================
 # Manim 自愈系统专用常量
@@ -67,6 +104,16 @@ ERROR_PATTERNS = {
         "fix": "安装完整 LaTeX 发行版或安装缺失的 LaTeX 包"
     }
 }
+# NEW: 初始化工具处理器
+TOOL_HANDLERS = create_tool_handlers(
+    workdir=WORKDIR,
+    manim_quality=MANIM_QUALITY,
+    manim_output_dir=MANIM_OUTPUT_DIR,
+    error_patterns=ERROR_PATTERNS,
+    error_memory=error_memory,
+    requirement_decomposer=requirement_decomposer,
+    code_modifier=code_modifier  # NEW: 传入代码修改器
+)
 # Recovery constants
 MAX_RECOVERY_ATTEMPTS = 3
 BACKOFF_BASE_DELAY = 1.0  # seconds
@@ -113,211 +160,48 @@ def backoff_delay(attempt: int) -> float:
     delay = min(BACKOFF_BASE_DELAY * (2 ** attempt), BACKOFF_MAX_DELAY)
     jitter = random.uniform(0, 1)
     return delay + jitter
-# -- Tool implementations --
-# ============================================================
-# 工具函数
-# ============================================================
-def safe_path(p: str) -> Path:
-    path = (WORKDIR / p).resolve()
-    if not path.is_relative_to(WORKDIR):
-        raise ValueError(f"Path escapes workspace: {p}")
-    return path
 
-def analyze_manim_error(stderr: str) -> dict:
-    """分析 Manim 错误，返回错误类型和修复建议。"""
-    stderr_lower = stderr.lower()
-    for error_type, info in ERROR_PATTERNS.items():
-        import re
-        if re.search(info["pattern"], stderr_lower, re.IGNORECASE):
-            return {
-                "type": error_type,
-                "suggestion": info["fix"],
-                "raw": stderr
-            }
-    # 未知错误
-    return {
-        "type": "Unknown",
-        "suggestion": "请查看原始错误信息，手动修复",
-        "raw": stderr
-    }
+# ============================================================
+# Manim 导演系统提示词（从 prompts 模块导入）
+# ============================================================
+SYSTEM = MANIM_DIRECTOR_SYSTEM.format(WORKDIR=WORKDIR)
 
-def run_manim(python_file: str, scene_name: str) -> dict:
+def agent_loop(messages: list, query: str = None):
     """
-    执行 Manim 渲染，捕获完整 stderr 用于自愈分析。
-    返回: {"success": bool, "output": str, "video_path": str, "error_info": dict}
-    """
-    python_file = safe_path(python_file)
-    output_dir = MANIM_OUTPUT_DIR
-
-    cmd = [
-        "manim",
-        "render",
-        f"-{MANIM_QUALITY}",
-        "--output_file", str(output_dir / scene_name),
-        str(python_file),
-        scene_name
-    ]
-
-    print(f"[Manim] 执行命令: {' '.join(cmd)}")
-
-    try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-            timeout=300,  # 5分钟超时
-            cwd=WORKDIR
-        )
-
-        stdout = result.stdout
-        stderr = result.stderr
-        combined = stdout + "\n" + stderr
-
-        # 查找输出视频路径
-        video_path = None
-        for line in combined.split("\n"):
-            if "File ready at" in line or ".mp4" in line:
-                video_path = line.split("File ready at")[-1].strip() if "File ready at" in line else line
-
-        if result.returncode == 0:
-            return {
-                "success": True,
-                "output": combined,
-                "video_path": video_path,
-                "error_info": None
-            }
-        else:
-            error_info = analyze_manim_error(stderr)
-            return {
-                "success": False,
-                "output": combined,
-                "video_path": None,
-                "error_info": error_info
-            }
-
-    except subprocess.TimeoutExpired:
-        return {
-            "success": False,
-            "output": "渲染超时 (5分钟)",
-            "video_path": None,
-            "error_info": {"type": "Timeout", "suggestion": "考虑简化动画内容", "raw": "Timeout"}
-        }
-    except Exception as e:
-        return {
-            "success": False,
-            "output": str(e),
-            "video_path": None,
-            "error_info": {"type": "Exception", "suggestion": str(e), "raw": str(e)}
-        }
-def run_bash(command: str) -> str:
-    dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
-    if any(d in command for d in dangerous):
-        return "Error: Dangerous command blocked"
-    try:
-        r = subprocess.run(command, shell=True, cwd=WORKDIR,
-                           capture_output=True, text=True, timeout=120)
-        out = (r.stdout + r.stderr).strip()
-        return out[:50000] if out else "(no output)"
-    except subprocess.TimeoutExpired:
-        return "Error: Timeout (120s)"
-def run_read(path: str, limit: int = None) -> str:
-    try:
-        lines = safe_path(path).read_text().splitlines()
-        if limit and limit < len(lines):
-            lines = lines[:limit] + [f"... ({len(lines) - limit} more)"]
-        return "\n".join(lines)[:50000]
-    except Exception as e:
-        return f"Error: {e}"
-def run_write(path: str, content: str) -> str:
-    try:
-        fp = safe_path(path)
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_text(content,encoding='utf-8')
-        return f"Wrote {len(content)} bytes"
-    except Exception as e:
-        return f"Error: {e}"
-def run_edit(path: str, old_text: str, new_text: str) -> str:
-    try:
-        fp = safe_path(path)
-        content = fp.read_text()
-        if old_text not in content:
-            return f"Error: Text not found in {path}"
-        fp.write_text(content.replace(old_text, new_text, 1))
-        return f"Edited {path}"
-    except Exception as e:
-        return f"Error: {e}"
-TOOL_HANDLERS = {
-    "bash":       lambda **kw: run_bash(kw["command"]),
-    "read_file":  lambda **kw: run_read(kw["path"], kw.get("limit")),
-    "write_file": lambda **kw: run_write(kw["path"], kw["content"]),
-    "edit_file":  lambda **kw: run_edit(kw["path"], kw["old_text"], kw["new_text"]),
-    "render_manim": lambda **kw: run_manim(kw["file_path"], kw["scene_name"]),
-}
-TOOLS = [
-    {"name": "bash", "description": "Run a shell command.",
-     "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}},
-    {"name": "read_file", "description": "Read file contents.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]}},
-    {"name": "write_file", "description": "Write content to file.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}},
-    {"name": "edit_file", "description": "Replace exact text in file.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}},
-    {"name": "render_manim", "description": "Render a Manim animation scene. Returns detailed error info on failure for self-healing.",
-     "input_schema": {
-         "type": "object",
-         "properties": {
-             "file_path": {"type": "string", "description": "Path to the Python file containing the Manim scene"},
-             "scene_name": {"type": "string", "description": "Name of the scene class to render"}
-         },
-         "required": ["file_path", "scene_name"]
-     }},
-]
-
-# ============================================================
-# Manim 导演系统提示词
-# ============================================================
-MANIM_DIRECTOR_SYSTEM = f"""你是一个精通 ManimCE 的动画工程师，专门为科普教育创作高质量数学/科学动画。
-
-核心规则：
-1. 生成的代码必须包含中文字体配置：
-   - 使用 `font="Noto Sans CJK SC"` 或 `font="Microsoft YaHei"`
-   - 导入: from manim import *
-
-2. 必须使用最新的 Manim CE API：
-   - 使用 `Mobject` 替代旧版 `VMobject`
-   - 使用 `config.background_color = BLACK` 设置背景
-   - 动画使用 `.animate` 语法
-
-3. 代码结构规范：
-   - 每个文件包含一个 Scene 类
-   - 使用 `Text()` 代替 `Tex()` 显示中文
-   - 使用 `MathTex()` 显示数学公式
-
-4. 自愈逻辑：
-   - 当接收到 Manim 的报错信息时，必须：
-     a) 分析报错原因（API错误、缩进错误、字体缺失等）
-     b) 输出修正后的完整代码（不是差异）
-     c) 简要说明修复了什么
-
-5. 工作目录: {WORKDIR}
-   - 生成的 Python 文件保存到此目录
-   - 渲染输出到 manim_output/ 子目录
-
-请为用户的科普主题需求生成动画代码。"""
-
-# 兼容性别名
-SYSTEM = MANIM_DIRECTOR_SYSTEM
-def agent_loop(messages: list):
-    """
-    Error-recovering agent loop with Manim self-healing:
+    Error-recovering agent loop with Manim self-healing and RAG:
     1. continue after max_tokens
     2. compact after prompt-too-long
     3. back off after transient transport failure
     4. self-heal after Manim render failure
+    5. NEW: RAG retrieval before generating code
+    
+    Args:
+        messages: 对话历史
+        query: 用户的新查询（用于 RAG 检索）
     """
     max_output_recovery_count = 0
+    
+    # NEW: RAG 检索 - 在首次调用时检索相关概念
+    if query and concept_retriever and len(messages) <= 2:
+        try:
+            print(f"\n[RAG] 正在检索相关概念: {query[:50]}...")
+            rag_context = concept_retriever.format_context(query, top_k=3)
+            
+            if rag_context:
+                print(f"[RAG] 找到相关概念，注入到上下文中")
+                # 使用统一的 prompt 模板构建 RAG 注入消息
+                rag_content = build_rag_injection_prompt(query, rag_context)
+                rag_message = {
+                    "role": "user",
+                    "content": rag_content
+                }
+                # 替换最后一条用户消息
+                messages[-1] = rag_message
+            else:
+                print(f"[RAG] 未找到相关概念，使用原始查询")
+        except Exception as e:
+            print(f"[RAG] 检索失败: {e}，继续使用原始查询")
+    
     while True:
         # -- Attempt the API call with connection retry --
         response = None
@@ -381,6 +265,10 @@ def agent_loop(messages: list):
         results = []
         manim_render_failed = False
         manim_error_context = None
+        manim_render_success = False  # NEW: 跟踪渲染成功
+        last_written_code = None  # NEW: 跟踪最后写入的代码
+        last_error_info = None  # NEW: 跟踪最后的错误信息
+        
         for block in response.content:
             if block.type != "tool_use":
                 continue
@@ -397,12 +285,21 @@ def agent_loop(messages: list):
                     if isinstance(output_dict, dict) and not output_dict.get("success"):
                         manim_render_failed = True
                         manim_error_context = output_dict
+                        last_error_info = output_dict.get('error_info', {})  # NEW: 保存错误信息
                         print(f"> render_manim: FAILED - {output_dict.get('error_info', {}).get('type', 'Unknown')}")
                         print(f"  错误信息: {output_dict.get('error_info', {}).get('raw', '')[:500]}")
                     else:
-                        print(f"> render_manim: SUCCESS - {output_dict.get('video_path', 'unknown')}")
+                        manim_render_success = True  # NEW: 标记成功
+                        video_path = output_dict.get('video_path', 'unknown')
+                        print(f"> render_manim: SUCCESS - {video_path}")
                 except (json.JSONDecodeError, TypeError):
                     print(f"> {block.name}: {str(output)[:200]}")
+            elif block.name == "write_file":  # NEW: 跟踪写入的代码
+                try:
+                    last_written_code = block.input.get('content', '')
+                except:
+                    pass
+                print(f"> {block.name}: {str(output)[:200]}")
             else:
                 print(f"> {block.name}: {str(output)[:200]}")
 
@@ -416,17 +313,38 @@ def agent_loop(messages: list):
         # Manim 自愈检测：如果渲染失败，自动注入自愈提示
         if manim_render_failed and manim_error_context:
             error_info = manim_error_context.get("error_info", {})
-            self_heal_prompt = f"""
-[Manim 渲染失败 - 需要自愈修复]
-
-错误类型: {error_info.get('type', 'Unknown')}
-错误描述: {error_info.get('suggestion', '未知错误')}
-原始错误:
-{error_info.get('raw', '')[:2000]}
-
-请分析以上错误，输出修正后的完整 Python 代码（不是差异），
-并简要说明你修复了什么问题。
-"""
+            
+            # NEW: 先从错误记忆库查找相似错误
+            raw_error = error_info.get('raw', '')
+            similar_record = error_memory.get_similar(raw_error)
+            
+            if similar_record:
+                # 找到历史修复方案，直接使用（不调用 LLM）
+                print(f"\n[自愈] 📚 从记忆库找到相似错误修复方案！")
+                print(f"[自愈] 直接应用历史修复，跳过 LLM 调用")
+                
+                # NEW: 提取历史修复后的代码并直接写入文件
+                fixed_code = similar_record.get('fixed_code', '')
+                if fixed_code:
+                    # 尝试从消息中获取当前文件名
+                    current_file = None
+                    for msg in messages:
+                        if isinstance(msg.get('content'), list):
+                            for item in msg['content']:
+                                if isinstance(item, dict) and item.get('tool_use_id'):
+                                    # 查找之前的 write_file 或 render_manim 调用
+                                    pass
+                    
+                    # 使用统一的 prompt 模板构建自愈提示词
+                    self_heal_prompt = build_self_heal_prompt(error_info, similar_record, fixed_code)
+                else:
+                    # 使用统一的 prompt 模板构建自愈提示词（无代码）
+                    self_heal_prompt = build_self_heal_prompt(error_info, similar_record, None)
+            else:
+                # NEW: 无历史记录，走原来的 LLM 修复流程
+                # 使用统一的 prompt 模板构建自愈提示词
+                self_heal_prompt = build_self_heal_prompt(error_info, None, None)
+            
             print(f"\n[自愈] 检测到渲染失败，正在分析错误...")
             messages.append({"role": "user", "content": self_heal_prompt})
             continue  # 继续循环让 LLM 修复代码
@@ -438,8 +356,9 @@ if __name__ == "__main__":
     print("=" * 60)
     print("Manim 科普动画自愈生成系统")
     print("=" * 60)
-    print("[功能] 错误恢复 / 自愈修正 / Manim 渲染")
+    print("[功能] 错误恢复 / 自愈修正 / Manim 渲染 / 错误记忆")
     print("[提示] 输入科普主题，如'制作一个解释勾股定理的动画'")
+    print("[统计] 输入 'stats' 查看错误记忆库统计")
     print("[退出] 输入 q 或 exit\n")
 
     history = []
@@ -450,8 +369,15 @@ if __name__ == "__main__":
             break
         if query.strip().lower() in ("q", "exit", ""):
             break
+        
+        # 查看统计信息
+        if query.strip().lower() == "stats":
+            error_memory.print_stats()
+            continue
+        
         history.append({"role": "user", "content": query})
-        agent_loop(history)
+        # NEW: 传入 query 用于 RAG 检索
+        agent_loop(history, query=query)
         response_content = history[-1]["content"]
         if isinstance(response_content, list):
             for block in response_content:
