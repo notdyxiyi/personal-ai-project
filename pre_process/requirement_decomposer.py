@@ -19,9 +19,28 @@ from anthropic import Anthropic
 from dotenv import load_dotenv
 # NEW: 导入 prompt 模板
 from prompts.prompts import REQUIREMENT_DECOMPOSER_SYSTEM
+# NEW: 导入 Pydantic 用于结构化输出
+from pydantic import BaseModel, Field
 
 
 
+
+
+# ============================================================
+# Pydantic 模型定义（用于结构化输出）
+# ============================================================
+
+class DecompositionResult(BaseModel):
+    """需求分解结果的 Pydantic 模型"""
+    steps: List[str] = Field(
+        description="场景步骤列表，每个元素是一个场景步骤的详细描述",
+        min_items=1,
+        max_items=15
+    )
+    warning: Optional[str] = Field(
+        default=None,
+        description="警告信息，如果步骤超过15个或需求过于复杂时提供"
+    )
 
 
 class RequirementDecomposer:
@@ -49,41 +68,61 @@ class RequirementDecomposer:
         )
         self.model = os.environ.get("MODEL_ID", "claude-3-sonnet-20240229")
     
-    def call_llm_for_decompose(self, prompt: str) -> str:
+    def call_llm_for_decompose(self, prompt: str) -> Dict:
         """
-        调用 LLM 进行需求分解
+        调用 LLM 进行需求分解（使用 Pydantic 结构化输出）
         
         Args:
             prompt: 发送给 LLM 的提示词
             
         Returns:
-            LLM 返回的文本响应
+            解析后的字典（符合 DecompositionResult Schema）
         """
         try:
+            # 使用 Anthropic 的 Structured Output 功能
             response = self.client.messages.create(
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=2000,
-                temperature=0.3  # 较低温度保证输出稳定性
+                temperature=0.3,
+                # 关键：使用 Pydantic 模型强制 JSON 输出
+                extra_body={
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": DecompositionResult.model_json_schema()
+                    }
+                }
             )
-            
-            # NEW: 处理不同类型的响应块
-            content_block = response.content[0]
-            
-            # 检查是否是 ThinkingBlock（DeepSeek 特殊格式）
-            if hasattr(content_block, 'thinking'):
-                # ThinkingBlock 有 thinking 和 text 属性
-                return content_block.text if hasattr(content_block, 'text') else content_block.thinking
-            elif hasattr(content_block, 'text'):
-                # 普通 TextBlock
-                return content_block.text
+            # 找到返回的内容
+            content_block = None
+            for block in response.content:
+                if hasattr(block, 'text'):
+                    content_block = block
+                    break
+
+
+            # 处理不同类型的响应块
+            if hasattr(content_block, 'text'):
+                result_text = content_block.text
+            elif hasattr(content_block, 'type') and content_block.type == 'thinking':
+                # 跳过 thinking block
+                return {"steps": ["创建场景：需求分解中..."], "warning": None}
             else:
-                # 其他类型，尝试转换为字符串
-                return str(content_block)
+                result_text = str(content_block)
+            
+            # 使用 Pydantic 验证和解析
+            result = DecompositionResult.model_validate_json(result_text)
+            
+            # 转换为字典返回
+            return result.model_dump()
                 
         except Exception as e:
             print(f"[Decomposer] LLM 调用失败: {e}")
-            raise
+            # 降级处理：返回默认结果
+            return {
+                "steps": ["创建场景：需求分解失败，使用默认单场景模式"],
+                "warning": f"自动分解失败: {str(e)[:100]}"
+            }
     
     def decompose(self, user_requirement: str) -> Dict:
         """
@@ -110,17 +149,12 @@ class RequirementDecomposer:
         full_prompt = system_prompt + "\n\n" + user_prompt
         
         try:
-            # 调用 LLM
-            response_text = self.call_llm_for_decompose(full_prompt)
+            # 调用 LLM（Pydantic 强制 JSON 输出）
+            result = self.call_llm_for_decompose(full_prompt)
             
-            # 解析 JSON 响应
-            result = self._parse_llm_response(response_text)
-            
-            # 验证结果
-            validated_result = self._validate_result(result, user_requirement)
-            
-            print(f"[Decomposer] 成功拆解为 {len(validated_result['steps'])} 个步骤")
-            return validated_result
+            # Pydantic 已经验证了格式，直接返回
+            print(f"[Decomposer] 成功拆解为 {len(result['steps'])} 个步骤")
+            return result
             
         except Exception as e:
             print(f"[Decomposer] 分解失败: {e}")
@@ -132,7 +166,10 @@ class RequirementDecomposer:
     
     def _parse_llm_response(self, response_text: str) -> Dict:
         """
-        解析 LLM 返回的 JSON 响应
+        [DEPRECATED] 解析 LLM 返回的 JSON 响应
+        
+        注意：现在使用 Pydantic 结构化输出，此方法已不再需要
+        保留仅用于向后兼容
         
         Args:
             response_text: LLM 的原始文本响应
@@ -172,7 +209,10 @@ class RequirementDecomposer:
     
     def _validate_result(self, result: Dict, original_requirement: str) -> Dict:
         """
-        验证和修正分解结果
+        [DEPRECATED] 验证和修正分解结果
+        
+        注意：现在使用 Pydantic 结构化输出，此方法已不再需要
+        保留仅用于向后兼容
         
         Args:
             result: LLM 返回的分解结果

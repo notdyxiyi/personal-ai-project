@@ -34,7 +34,7 @@ class ErrorMemory:
     
     # 预定义6种错误类型的关键词映射
     KEYWORD_MAP = {
-        "FontNotFound": ["font", "not found", "找不到字体", "missing font", "fontconfig"],
+        "FontNotFound": ["font", "not found", "找不到字体", "missing font", "fontconfig", "couldn't load font", "falling back to"],
         "IndentationError": ["indentation", "indent", "缩进", "unexpected indent"],
         "SyntaxError": ["syntax", "syntaxerror", "语法错误", "invalid syntax", "unexpected eof"],
         "ModuleNotFound": ["module not found", "no module named", "importerror", "模块未找到"],

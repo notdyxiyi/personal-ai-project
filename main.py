@@ -2,7 +2,7 @@
 # Harness: resilience -- a robust agent recovers instead of crashing.
 # Adapted for Manim Animation Self-Healing System
 """
-s11_error_recovery.py - Manim Animation Self-Healing System
+main.py - Manim Animation Self-Healing System
 基于错误恢复架构，改造为 Manim 科普动画自动生成系统。
 
 核心功能：
@@ -80,7 +80,7 @@ MANIM_OUTPUT_DIR.mkdir(exist_ok=True)
 # 错误模式及修复策略
 ERROR_PATTERNS = {
     "FontNotFound": {
-        "pattern": r"Font.*not found|找不到字体|missing font",
+        "pattern": r"Font.*not found|找不到字体|missing font|couldn't load font|falling back to",
         "fix": "确保使用系统中已安装的字体，如 'SimHei', 'Microsoft YaHei', 或设置 font='Noto Sans CJK SC'"
     },
     "IndentationError": {
@@ -118,43 +118,192 @@ TOOL_HANDLERS = create_tool_handlers(
 MAX_RECOVERY_ATTEMPTS = 3
 BACKOFF_BASE_DELAY = 1.0  # seconds
 BACKOFF_MAX_DELAY = 30.0  # seconds
-TOKEN_THRESHOLD = 50000   # chars / 4 ~ tokens for compact trigger
+
+# ============================================================
+# Token 管理：更准确的估算与智能压缩
+# ============================================================
+# Anthropic Claude 的 token 估算经验值：
+#   英文: ~4 chars/token
+#   中文: ~2 chars/token (中文每个字约 1.5-2 token)
+#   JSON/代码: ~1 token per 2-3 chars
+# 我们采用保守估算（预估偏大更安全）
+TOKEN_THRESHOLD = 120000   # 主动压缩阈值（约 120k tokens 时触发）
+TOKEN_HARD_LIMIT = 180000  # 硬性限制（API 实际限制约 200k，留余量）
+
 CONTINUATION_MESSAGE = (
     "Output limit hit. Continue directly from where you stopped -- "
     "no recap, no repetition. Pick up mid-sentence if needed."
 )
+
 def estimate_tokens(messages: list) -> int:
-    """Rough token estimate: ~4 chars per token."""
-    return len(json.dumps(messages, default=str)) // 4
+    """
+    相对准确的 token 估算。
+
+    对不同内容类型采用不同比率：
+    - 纯文本（英文）：~4 chars/token
+    - 中文/JSON/代码：~2 chars/token
+    - tool_use/tool_result 等结构化内容：加权
+
+    返回一个尽量不小于实际 token 数的估算值（上界估算）。
+    """
+    if not messages:
+        return 0
+
+    total_chars = len(json.dumps(messages, default=str))
+
+    # Anthropic 的 token 化中，中文/代码占 token 更多
+    # 保守估算：整体按 2.5 chars/token
+    estimated = total_chars // 2
+
+    # 加上 message 结构开销（每条消息有 role + content 的 JSON 结构性 token）
+    estimated += len(messages) * 20  # 每条消息约 20 token 的结构开销
+
+    return estimated
+
+def trim_tool_results(messages: list, max_result_len: int = 2000) -> list:
+    """
+    裁剪 tool_result 中的大段内容，保留关键摘要。
+
+    对于 decompose_requirement 这样的工具，结果中的 steps 数组可能很长，
+    只保留步骤标题 + 省略号。
+    """
+    trimmed_count = 0
+    for msg in messages:
+        content = msg.get("content", "")
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "tool_result":
+                result_str = str(item.get("content", ""))
+                if len(result_str) > max_result_len:
+                    # 尝试提取关键信息
+                    try:
+                        parsed = json.loads(result_str)
+                        if isinstance(parsed, dict) and "steps" in parsed:
+                            steps = parsed["steps"]
+                            # 只保留步骤标题（每步截取前 80 字）
+                            truncated_steps = [
+                                (s[:80] + "...") if len(s) > 80 else s
+                                for s in steps
+                            ]
+                            item["content"] = json.dumps(
+                                {"steps": truncated_steps, "warning": parsed.get("warning")},
+                                ensure_ascii=False
+                            ) + f"\n[原结果 {len(result_str)} 字符，已压缩。共 {len(steps)} 个步骤]"
+                            trimmed_count += 1
+                    except (json.JSONDecodeError, TypeError):
+                        # 不是 JSON，直接截断
+                        item["content"] = result_str[:max_result_len] + f"\n... [已截断，原长 {len(result_str)} 字符]"
+                        trimmed_count += 1
+    if trimmed_count > 0:
+        print(f"[Token] 已裁剪 {trimmed_count} 个大 tool_result")
+    return messages
+
 def auto_compact(messages: list) -> list:
     """
-    Compress conversation history into a short continuation summary.
+    智能压缩对话历史，保留关键上下文（无 LLM 调用）。
+
+    策略：
+    1. 始终保留第一条 user 消息（任务定义）
+    2. 保留最近 N 轮工具调用（最近的具体工作）
+    3. 中间历史压缩为一句话摘要
     """
-    conversation_text = json.dumps(messages, default=str)[:80000]
+    if len(messages) <= 3:
+        return messages
+
+    preserved = []
+
+    # 第一条 user 消息
+    if messages and messages[0].get("role") == "user":
+        preserved.append(messages[0])
+    else:
+        preserved.append(messages[0])
+
+    # 保留最后 2 轮交互
+    last_rounds = []
+    i = len(messages) - 1
+    rounds_collected = 0
+    while i >= 0 and rounds_collected < 2:
+        msg = messages[i]
+        role = msg.get("role", "")
+        content = msg.get("content", "")
+
+        if isinstance(content, list) and any(
+            isinstance(item, dict) and item.get("type") in ("tool_result", "tool_use")
+            for item in content
+        ):
+            last_rounds.insert(0, msg)
+        else:
+            last_rounds.insert(0, msg)
+            if isinstance(content, str) and role == "assistant":
+                rounds_collected += 1
+
+        i -= 1
+
+    preserved.extend(last_rounds)
+
+    # 添加压缩注释
+    lost_count = len(messages) - len(preserved)
+    if lost_count > 0:
+        compact_note = {
+            "role": "user",
+            "content": (
+                "[系统自动压缩] 中间 {} 轮对话历史已被压缩以节省 token 空间。\n"
+                "原始任务目标不变：{}。\n"
+                "请直接从最后的状态继续工作，无需重复之前的步骤。"
+            ).format(lost_count, str(messages[0].get("content", ""))[:200])
+        }
+        preserved.insert(1, compact_note)
+
+    print(f"[Token] 压缩完成: {len(messages)} -> {len(preserved)} 条消息 "
+          f"(压缩了 {lost_count} 轮)")
+
+    return preserved
+
+def auto_compact_llm(messages: list) -> list:
+    """
+    LLM 辅助压缩（当截断式压缩不够时使用）。
+
+    只在 TOKEN_HARD_LIMIT 被超过时调用，用 LLM 生成摘要。
+    """
+    first_msg = messages[0] if messages else {}
+    last_msgs = messages[-4:] if len(messages) >= 4 else messages
+
+    summary_input = {
+        "task": str(first_msg.get("content", ""))[:200],
+        "recent_history": [
+            {k: (v if k == "role" else str(v)[:300]) for k, v in m.items()}
+            for m in last_msgs
+        ]
+    }
+
     prompt = (
-        "Summarize this conversation for continuity. Include:\n"
+        "Summarize the conversation below for continuity. Include:\n"
         "1) Task overview and success criteria\n"
         "2) Current state: completed work, files touched\n"
         "3) Key decisions and failed approaches\n"
         "4) Remaining next steps\n"
         "Be concise but preserve critical details.\n\n"
-        + conversation_text
+        + json.dumps(summary_input, ensure_ascii=False, default=str)
     )
     try:
         response = client.messages.create(
             model=MODEL,
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=4000,
+            max_tokens=9000,
+            timeout=600,  # 10 分钟超时
         )
         summary = response.content[0].text
     except Exception as e:
         summary = f"(compact failed: {e}). Previous context lost."
+
     continuation = (
         "This session continues from a previous conversation that was compacted. "
         f"Summary of prior context:\n\n{summary}\n\n"
         "Continue from where we left off without re-asking the user."
     )
     return [{"role": "user", "content": continuation}]
+
 def backoff_delay(attempt: int) -> float:
     """Exponential backoff with jitter: base * 2^attempt + random(0, 1)."""
     delay = min(BACKOFF_BASE_DELAY * (2 ** attempt), BACKOFF_MAX_DELAY)
@@ -180,12 +329,14 @@ def agent_loop(messages: list, query: str = None):
         query: 用户的新查询（用于 RAG 检索）
     """
     max_output_recovery_count = 0
-    
+    # 统计本轮 tool_use 轮数，用于判断是否该压缩
+    tool_loop_count = 0
+
     # NEW: RAG 检索 - 在首次调用时检索相关概念
     if query and concept_retriever and len(messages) <= 2:
         try:
             print(f"\n[RAG] 正在检索相关概念: {query[:50]}...")
-            rag_context = concept_retriever.format_context(query, top_k=3)
+            rag_context = concept_retriever.format_context(query, top_k=2)
             
             if rag_context:
                 print(f"[RAG] 找到相关概念，注入到上下文中")
@@ -203,13 +354,41 @@ def agent_loop(messages: list, query: str = None):
             print(f"[RAG] 检索失败: {e}，继续使用原始查询")
     
     while True:
+        tool_loop_count += 1
+
+        # ================================================================
+        # 前置 Token 检查：在调用 API 前检查并主动压缩
+        # ================================================================
+        # 1. 先裁剪大 tool_result（无损减肥，不丢失关键信息）
+        messages = trim_tool_results(messages, max_result_len=2000)
+
+        # 2. 估算 token
+        current_tokens = estimate_tokens(messages)
+
+        # 3. 根据 token 量级决定策略
+        if current_tokens > TOKEN_HARD_LIMIT:
+            # 严重超限：使用 LLM 摘要压缩
+            print(f"[Token] 严重超限 ({current_tokens} > {TOKEN_HARD_LIMIT})，使用 LLM 深度压缩...")
+            messages = auto_compact_llm(messages)
+            print(f"[Token] LLM 压缩后估算: {estimate_tokens(messages)} tokens")
+        elif current_tokens > TOKEN_THRESHOLD:
+            # 中度超限：使用截断式压缩（无 LLM 调用，速度快）
+            print(f"[Token] Token 估算 {current_tokens} 超过阈值 {TOKEN_THRESHOLD}，智能压缩中...")
+            messages = auto_compact(messages)
+            print(f"[Token] 压缩后估算: {estimate_tokens(messages)} tokens")
+        elif tool_loop_count > 0 and (tool_loop_count % 5 == 0):
+            # 预防性维护：每 5 轮工具循环检查一次，提前裁剪
+            print(f"[Token] 预防性检查 (第 {tool_loop_count} 轮): "
+                  f"{current_tokens} tokens，阈值 {TOKEN_THRESHOLD}")
+
         # -- Attempt the API call with connection retry --
         response = None
         for attempt in range(MAX_RECOVERY_ATTEMPTS + 1):
             try:
                 response = client.messages.create(
                     model=MODEL, system=SYSTEM, messages=messages,
-                    tools=TOOLS, max_tokens=8000,
+                    tools=TOOLS, max_tokens=120000,
+                    timeout=1800,  # 30 分钟超时，避免 SDK 0.104.1 的 10 分钟流式限制
                 )
                 break  # success
             except APIError as e:
@@ -217,7 +396,7 @@ def agent_loop(messages: list, query: str = None):
                 # Strategy 2: prompt_too_long -> compact and retry
                 if "overlong_prompt" in error_body or ("prompt" in error_body and "long" in error_body):
                     print(f"[Recovery] Prompt too long. Compacting... (attempt {attempt + 1})")
-                    messages[:] = auto_compact(messages)
+                    messages = auto_compact_llm(messages)
                     continue
                 # Strategy 3: connection/rate errors -> backoff
                 if attempt < MAX_RECOVERY_ATTEMPTS:
@@ -272,6 +451,7 @@ def agent_loop(messages: list, query: str = None):
         for block in response.content:
             if block.type != "tool_use":
                 continue
+
             handler = TOOL_HANDLERS.get(block.name)
             try:
                 output = handler(**(block.input or {})) if handler else f"Unknown: {block.name}"
@@ -348,10 +528,6 @@ def agent_loop(messages: list, query: str = None):
             print(f"\n[自愈] 检测到渲染失败，正在分析错误...")
             messages.append({"role": "user", "content": self_heal_prompt})
             continue  # 继续循环让 LLM 修复代码
-        # Check if we should auto-compact (proactive, not just reactive)
-        if estimate_tokens(messages) > TOKEN_THRESHOLD:
-            print("[Recovery] Token estimate exceeds threshold. Auto-compacting...")
-            messages[:] = auto_compact(messages)
 if __name__ == "__main__":
     print("=" * 60)
     print("Manim 科普动画自愈生成系统")
